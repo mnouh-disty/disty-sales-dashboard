@@ -8,10 +8,16 @@ export function parseExpense(value){
   return Math.round(Number(value)*100);
 }
 export const defaultTrendyolSettings=Object.freeze({"handling":125,"packaging":150,"returnRate":8,"salesVat":15,"purchaseVat":15,"purchaseRecovery":100});
+export const defaultAmazonSettings=Object.freeze({handling:0,inbound:0,storage:0});
 export function validateTrendyolSettings(s){
  const keys=Object.keys(defaultTrendyolSettings);
  if(!s||!keys.every(k=>typeof s[k]==='number'&&Number.isFinite(s[k])&&s[k]>=0))throw Error('Enter valid non-negative settings.');
  if(!['handling','packaging'].every(k=>Number.isSafeInteger(s[k])&&s[k]<=100000000)||s.returnRate>=100||['salesVat','purchaseVat','purchaseRecovery'].some(k=>s[k]>100))throw Error('Invalid cost or percentage. Return rate must be below 100%.');
+ return Object.fromEntries(keys.map(k=>[k,s[k]]));
+}
+export function validateAmazonSettings(s){
+ const keys=Object.keys(defaultAmazonSettings);
+ if(!s||!keys.every(k=>Number.isSafeInteger(s[k])&&s[k]>=0&&s[k]<=100000000))throw Error('Enter valid non-negative Amazon costs.');
  return Object.fromEntries(keys.map(k=>[k,s[k]]));
 }
 const categoryKey=(channel,category)=>JSON.stringify([channel,category]);
@@ -45,36 +51,36 @@ function resolveRule(channel,line,config){
  const category=recognizeCommissionCategory(channel,line.product);
  return {rule:category?config.categories.get(categoryKey(channel,category)):null,category,source:category?'automatic':'uncertain',exact};
 }
-export function autoExpenses(o,delivery={},commissionConfig={}){
- const amazon=o.channel==='Amazon.sa',config=commissionConfig.categories instanceof Map?commissionConfig:prepareCommissionConfig(commissionConfig);let commission=0,opsCost=0,inbound=0,storage=0,missingRate=false,missingDelivery=false,inboundKnown=true,storageKnown=true;const categories=[];
+export function autoExpenses(o,delivery={},commissionConfig={},amazonSettings=defaultAmazonSettings){
+ const amazon=o.channel==='Amazon.sa',config=commissionConfig.categories instanceof Map?commissionConfig:prepareCommissionConfig(commissionConfig),amazonCosts=validateAmazonSettings(amazonSettings);let commission=0,opsCost=0,inbound=0,storage=0,missingRate=false,missingDelivery=false;const categories=[];
  for(const l of o.activeLines||[]){
   const resolved=resolveRule(o.channel,l,config),rule=resolved.rule,unit=l.qty>0?l.revenueCents/l.qty:0;
   if(!l.qty)continue;
   if(!rule)missingRate=true;
   else commission+=commissionFee(rule,unit,l.qty);
-  if(amazon){const operational=resolved.exact;if(Number.isFinite(operational?.inbound))inbound+=operational.inbound*100*l.qty;else if(rule)inbound+=400*l.qty;else inboundKnown=false;if(Number.isFinite(operational?.storage))storage+=operational.storage*100*l.qty;else storageKnown=false;}
+  if(amazon){inbound+=amazonCosts.inbound*l.qty;storage+=amazonCosts.storage*l.qty;}
   categories.push({sku:l.sku,category:resolved.category,source:resolved.source,uncertain:!rule});
   if(amazon){const fee=delivery[l.sku];if(!Number.isSafeInteger(fee)||fee<0)missingDelivery=true;else opsCost+=fee*l.qty;}
  }
- return {commission:missingRate?null:commission,opsCost:amazon?(missingDelivery?null:opsCost):1500*o.qty,inbound:amazon?(inboundKnown?inbound:null):0,storage:amazon?(storageKnown?storage:null):0,categories};
+ return {commission:missingRate?null:commission,opsCost:amazon?(missingDelivery?null:opsCost):1500*o.qty,inbound:amazon?inbound:0,storage:amazon?storage:0,categories};
 }
-export function calculateOrder(o,e,settings=defaultTrendyolSettings){
+export function calculateOrder(o,e,settings=defaultTrendyolSettings,amazonSettings=defaultAmazonSettings){
  const trend=o.channel==='Trendyol',s=settings,automatic=Array.isArray(o.activeLines),amazon=o.channel==='Amazon.sa'&&automatic;
  const revenue=trend?o.revenueCents/(1+s.salesVat/100):amazon?o.revenueCents/1.15:o.revenueCents;
  const complete=expenseFields.every(k=>Number.isFinite(e[k])&&e[k]>=0);
  if(!complete)return {revenueNet:revenue,total:null,profit:null,margin:null,actualProfit:null,actualMargin:null,handling:null,packaging:null,reserve:null,economic:null};
  const productCost=trend?e.productCost/(1+s.purchaseVat/100)*(1+s.purchaseVat/100*(1-s.purchaseRecovery/100)):amazon?e.productCost/1.15:e.productCost;
- const handling=trend?o.qty*s.handling:amazon?o.qty*125:0,packaging=trend?o.qty*s.packaging:0;
+ const handling=trend?o.qty*s.handling:amazon?o.qty*validateAmazonSettings(amazonSettings).handling:0,packaging=trend?o.qty*s.packaging:0;
  const reserve=trend&&o.qty>0?(e.opsCost+handling+packaging)*s.returnRate/(100-s.returnRate):0;
  const economic={productCost,commission:e.commission,opsCost:e.opsCost};
  const inbound=amazon?(o.auto?.inbound??null):0,storage=amazon?(o.auto?.storage??null):0;
- // Unknown operational inputs remain null in the UI. Profit uses known costs only and is explicitly marked provisional.
+ // Keep null distinct from a configured zero if a future cost source is unavailable.
  const provisionalCosts=amazon?[...(inbound===null?['inbound']:[]),...(storage===null?['storage']:[])]:[];
  const actualTotal=productCost+e.commission+e.opsCost+handling+packaging+(inbound??0)+(storage??0);
  const total=actualTotal+reserve,profit=revenue-total,actualProfit=revenue-actualTotal;
  return {revenueNet:revenue,total,profit,margin:revenue>0?profit/revenue:null,actualProfit,actualMargin:revenue>0?actualProfit/revenue:null,handling,packaging,reserve,economic,inbound,storage,provisionalCosts};
 }
-export function buildOrders(lines,expenses={},settings=defaultTrendyolSettings,delivery=null,commissionConfig={}){
+export function buildOrders(lines,expenses={},settings=defaultTrendyolSettings,delivery=null,commissionConfig={},amazonSettings=defaultAmazonSettings){
   const map=new Map(),seen=new Set();
   for(const r of lines){
     const lineKey=JSON.stringify([r.channel,r.orderId,r.lineId]);if(seen.has(lineKey))continue;seen.add(lineKey);
@@ -87,10 +93,10 @@ export function buildOrders(lines,expenses={},settings=defaultTrendyolSettings,d
   }
   const prepared=prepareCommissionConfig(commissionConfig);
   return [...map.values()].map(o=>{
-    const saved=expenses[o.key]||{},auto=delivery===null?null:autoExpenses(o,delivery,prepared),e=auto?{...saved,commission:o.qty===0?(saved.commission??0):auto.commission,opsCost:o.qty===0?(saved.opsCost??0):auto.opsCost}:saved;if(!auto)delete o.activeLines;o.auto=auto;const status=o.statuses.size===1?[...o.statuses][0]:'Mixed';
+    const saved=expenses[o.key]||{},auto=delivery===null?null:autoExpenses(o,delivery,prepared,amazonSettings),e=auto?{...saved,commission:o.qty===0?(saved.commission??0):auto.commission,opsCost:o.qty===0?(saved.opsCost??0):auto.opsCost}:saved;if(!auto)delete o.activeLines;o.auto=auto;const status=o.statuses.size===1?[...o.statuses][0]:'Mixed';
     const missing=expenseFields.filter(k=>!Number.isFinite(e[k])||e[k]<0);
     const complete=missing.length===0;
-    const calculation=calculateOrder(o,e,settings);
+    const calculation=calculateOrder(o,e,settings,amazonSettings);
     return {...o,items:[...o.items],skus:[...o.skus],statuses:[...o.statuses],status,expense:e,savedExpense:saved,missing,complete,...calculation};
   }).sort((a,b)=>b.day.localeCompare(a.day)||a.orderId.localeCompare(b.orderId));
 }
